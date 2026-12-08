@@ -2848,6 +2848,287 @@ function applyItemMasterToRecords(){
   }
 }
 
+
+/* ======================= SHARED SALES SYNC (SUPABASE) ======================= */
+const SALES_SHARED_TABLE = 'sales_shared_files';
+const SALES_SHARED_CACHE_KEY = 'sip_shared_sales_cache_v1';
+
+const SALES_SHARED_SQL = `create table if not exists public.sales_shared_files (
+  file_id text primary key,
+  name text not null,
+  file_size bigint default 0,
+  uploaded_at bigint default 0,
+  report_type text default 'sales',
+  days integer default 30,
+  reporting_days integer default 30,
+  report_month text default '',
+  report_year text default '',
+  period_type text default 'full',
+  period_start text default '',
+  period_end text default '',
+  sheet_name text default '',
+  record_count integer default 0,
+  has_sales boolean default true,
+  has_stock boolean default false,
+  records_json jsonb not null default '[]'::jsonb,
+  updated_at timestamptz default now()
+);
+alter table public.sales_shared_files enable row level security;
+create policy "allow_read_shared_sales" on public.sales_shared_files
+  for select using (true);
+create policy "allow_write_auth_shared_sales" on public.sales_shared_files
+  for all to authenticated using (true) with check (true);
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.sales_shared_files TO authenticated, anon;`;
+
+let _salesSharedMissing = false;
+let _salesSharedLastSync = 0;
+let _salesSharedSyncing = false;
+
+function serializeSalesRecordForCloud(r){
+  return {
+    rowNo: r.rowNo ?? 0,
+    itemNo: r.itemNo || '',
+    itemName: r.itemName || '',
+    barcode: r.barcode || '',
+    branchNo: r.branchNo || '',
+    branchName: r.branchName || '',
+    department: r.department || '',
+    subgroupNo: r.subgroupNo || '',
+    unit: r.unit || '',
+    supplierName: r.supplierName || '',
+    supplierNo: r.supplierNo || '',
+    invoiceNo: r.invoiceNo || '',
+    salesQty: r.salesQty ?? null,
+    netSales: r.netSales ?? null,
+    cost: r.cost ?? null,
+    profit: r.profit ?? null,
+    profitPct: r.profitPct ?? null,
+    availQty: r.availQty ?? null,
+    salesDate: (r.salesDate instanceof Date && !isNaN(r.salesDate)) ? fmtDate(r.salesDate) : (r.salesDate || null)
+  };
+}
+
+function hydrateSalesRecordFromCloud(fileId, raw){
+  let dt = null;
+  if (raw.salesDate){
+    dt = (raw.salesDate instanceof Date) ? raw.salesDate : parseDateVal(raw.salesDate);
+  }
+  return {
+    fileId,
+    rowNo: raw.rowNo ?? 0,
+    itemNo: raw.itemNo || '',
+    itemName: raw.itemName || '',
+    barcode: raw.barcode || '',
+    branchNo: raw.branchNo || '',
+    branchName: raw.branchName || '',
+    department: raw.department || '',
+    subgroupNo: raw.subgroupNo || '',
+    unit: raw.unit || '',
+    supplierName: raw.supplierName || '',
+    supplierNo: raw.supplierNo || '',
+    invoiceNo: raw.invoiceNo || '',
+    salesQty: raw.salesQty ?? null,
+    netSales: raw.netSales ?? null,
+    cost: raw.cost ?? null,
+    profit: raw.profit ?? null,
+    profitPct: raw.profitPct ?? null,
+    availQty: raw.availQty ?? null,
+    salesDate: dt
+  };
+}
+
+function renderSharedSalesStatus(){
+  const el = document.getElementById('sharedSalesStatus');
+  if (!el) return;
+  const sharedCount = state.files.filter(f => !f.isDemo).length;
+  const sqlTip = _salesSharedMissing
+    ? `<div style="margin-top:6px;font-size:11px;color:#fcd34d">⚠️ Table <code>public.sales_shared_files</code> not created yet. <a href="#" id="copySharedSalesSql" style="color:#34d399;text-decoration:underline">Copy SQL</a> &amp; run in Supabase SQL Editor so anyone opening the link gets live sales data.</div>`
+    : '';
+  const syncBadge = _salesSharedMissing
+    ? 'Local session (Create table for shared link sync)'
+    : (_salesSharedLastSync ? `Live Link Synced (${new Date(_salesSharedLastSync).toLocaleTimeString()}) ✔` : 'Ready for shared link sync');
+  el.innerHTML = `<b>${sharedCount}</b> sales file(s) · <b>${state.records.length.toLocaleString()}</b> records · ${esc(syncBadge)}` + sqlTip;
+  const copyLink = document.getElementById('copySharedSalesSql');
+  if (copyLink){
+    copyLink.onclick = (ev) => {
+      ev.preventDefault();
+      navigator.clipboard?.writeText(SALES_SHARED_SQL)
+        .then(() => toast('Shared Sales SQL copied ✔', 'ok'))
+        .catch(() => toast('Copy failed', 'warn'));
+    };
+  }
+}
+
+async function syncSharedSalesFileToSupabase(fileMeta, recs){
+  if (!fileMeta || fileMeta.isDemo) return;
+  try {
+    const payload = [{
+      file_id: fileMeta.id,
+      name: fileMeta.name,
+      file_size: fileMeta.size || 0,
+      uploaded_at: fileMeta.uploadedAt || Date.now(),
+      report_type: fileMeta.type || 'sales',
+      days: fileMeta.days || 30,
+      reporting_days: fileMeta.reportingDays || fileMeta.days || 30,
+      report_month: fileMeta.reportMonth || '',
+      report_year: fileMeta.reportYear || '',
+      period_type: fileMeta.periodType || 'full',
+      period_start: fileMeta.periodStart || '',
+      period_end: fileMeta.periodEnd || '',
+      sheet_name: fileMeta.sheetName || '',
+      record_count: recs.length,
+      has_sales: !!fileMeta.hasSales,
+      has_stock: !!fileMeta.hasStock,
+      records_json: recs.map(serializeSalesRecordForCloud)
+    }];
+    const res = await fetch(
+      `${SUPABASE_URL}/rest/v1/${SALES_SHARED_TABLE}?on_conflict=file_id`,
+      {
+        method: 'POST',
+        headers: sbHeaders({ Prefer: 'resolution=merge-duplicates,return=minimal' }),
+        body: JSON.stringify(payload)
+      }
+    );
+    if (!res.ok){
+      const errTxt = await res.text().catch(() => '');
+      if (isMissingTableErr(errTxt) || errTxt.includes('sales_shared_files')){
+        _salesSharedMissing = true;
+        renderSharedSalesStatus();
+        toast('Sales imported locally. Create public.sales_shared_files in Supabase to share live link data.', 'warn');
+        return;
+      }
+      if (errTxt.includes('42501') || errTxt.toLowerCase().includes('permission denied')){
+        toast('Shared sales cloud sync needs table permissions (42501). Data is active locally.', 'warn');
+        return;
+      }
+      throw new Error(errTxt.slice(0, 300));
+    }
+    _salesSharedMissing = false;
+    _salesSharedLastSync = Date.now();
+    renderSharedSalesStatus();
+  } catch (err){
+    console.warn('Shared sales sync note:', err.message);
+  }
+}
+
+async function deleteSharedSalesFileFromSupabase(fileId){
+  if (!fileId) return;
+  try {
+    const res = await fetch(
+      `${SUPABASE_URL}/rest/v1/${SALES_SHARED_TABLE}?file_id=eq.${encodeURIComponent(fileId)}`,
+      {
+        method: 'DELETE',
+        headers: sbHeaders({ Prefer: 'return=minimal' })
+      }
+    );
+    if (res.ok){
+      _salesSharedLastSync = Date.now();
+      renderSharedSalesStatus();
+    }
+  } catch (e){}
+}
+
+async function loadSharedSalesFromSupabase(silent = false){
+  if (_salesSharedSyncing) return;
+  _salesSharedSyncing = true;
+  try {
+    const res = await fetch(
+      `${SUPABASE_URL}/rest/v1/${SALES_SHARED_TABLE}?select=file_id,name,file_size,uploaded_at,report_type,days,reporting_days,report_month,report_year,period_type,period_start,period_end,sheet_name,record_count,has_sales,has_stock,records_json&order=uploaded_at.asc`,
+      { headers: sbHeaders() }
+    );
+    if (!res.ok){
+      const errTxt = await res.text().catch(() => '');
+      if (isMissingTableErr(errTxt) || errTxt.includes('sales_shared_files')){
+        _salesSharedMissing = true;
+        renderSharedSalesStatus();
+      }
+      return;
+    }
+    _salesSharedMissing = false;
+    const remoteRows = await res.json();
+    if (!Array.isArray(remoteRows)) return;
+
+    const remoteIds = new Set(remoteRows.map(r => r.file_id).filter(Boolean));
+    const localNonDemoFiles = state.files.filter(f => !f.isDemo);
+    const localIds = new Set(localNonDemoFiles.map(f => f.id));
+
+    let changed = false;
+
+    // Remove locally cached files that were deleted on the shared link
+    if (remoteRows.length > 0){
+      const removedLocalIds = localNonDemoFiles.filter(f => !remoteIds.has(f.id) && f._fromShared).map(f => f.id);
+      if (removedLocalIds.length > 0){
+        const remSet = new Set(removedLocalIds);
+        state.files = state.files.filter(f => !remSet.has(f.id));
+        state.records = state.records.filter(r => !remSet.has(r.fileId));
+        changed = true;
+      }
+    }
+
+    // Add or update remote shared files
+    for (const rr of remoteRows){
+      if (!rr || !rr.file_id) continue;
+      const recArr = Array.isArray(rr.records_json) ? rr.records_json : [];
+      const existingFile = state.files.find(f => f.id === rr.file_id);
+      if (!existingFile || existingFile.recordCount !== (rr.record_count ?? recArr.length) || existingFile.uploadedAt !== (rr.uploaded_at || 0)){
+        if (existingFile){
+          state.files = state.files.filter(f => f.id !== rr.file_id);
+          state.records = state.records.filter(r => r.fileId !== rr.file_id);
+        }
+        // Clear demo data when shared sales data is loaded
+        const demoIds = state.files.filter(f => f.isDemo).map(f => f.id);
+        if (demoIds.length > 0){
+          const dSet = new Set(demoIds);
+          state.files = state.files.filter(f => !dSet.has(f.id));
+          state.records = state.records.filter(r => !dSet.has(r.fileId));
+        }
+
+        const fObj = {
+          id: rr.file_id,
+          name: rr.name || 'Shared_Sales.xlsx',
+          size: rr.file_size || 0,
+          uploadedAt: rr.uploaded_at || Date.now(),
+          type: rr.report_type || 'sales',
+          days: rr.days || 30,
+          reportingDays: rr.reporting_days || rr.days || 30,
+          reportMonth: rr.report_month || '',
+          reportYear: rr.report_year || '',
+          periodType: rr.period_type || 'full',
+          periodStart: rr.period_start || '',
+          periodEnd: rr.period_end || '',
+          sheetName: rr.sheet_name || '',
+          recordCount: rr.record_count ?? recArr.length,
+          hasSales: rr.has_sales !== undefined ? !!rr.has_sales : true,
+          hasStock: !!rr.has_stock,
+          isDemo: false,
+          _fromShared: true
+        };
+        state.files.push(fObj);
+        for (let i = 0; i < recArr.length; i++){
+          state.records.push(hydrateSalesRecordFromCloud(rr.file_id, recArr[i]));
+        }
+        changed = true;
+      }
+    }
+
+    _salesSharedLastSync = Date.now();
+    if (changed){
+      bump();
+      renderFilterBar();
+      buildNav();
+      renderFileList();
+      renderView();
+      if (!silent) toast('Shared Sales Excel synced from link ✔', 'ok');
+    } else {
+      renderSharedSalesStatus();
+    }
+  } catch (e){
+    console.warn('Load shared sales error:', e.message);
+  } finally {
+    _salesSharedSyncing = false;
+  }
+}
+
 /* ============================== 4. STATE ============================== */
 const state = {
   lang: 'en',
@@ -5855,11 +6136,18 @@ function renderUpload(host){
 function renderFileList(){
   const host = $('#fileList');
   if (!host) return;
+  const syncBar = `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 14px;border:1px solid var(--border);border-radius:11px;margin-bottom:12px;background:var(--card)">
+    <div id="sharedSalesStatus" style="font-size:12px;color:var(--muted)"></div>
+    <button type="button" class="btn sm" id="btnRefreshSharedSales">🔄 Sync Link Data</button>
+  </div>`;
   if (!state.files.length){
-    host.innerHTML = `<div class="empty" style="padding:36px"><div class="big">🗂️</div><h3>${t('noFile')}</h3></div>`;
+    host.innerHTML = syncBar + `<div class="empty" style="padding:36px"><div class="big">🗂️</div><h3>${t('noFile')}</h3></div>`;
+    const rBtn = document.getElementById('btnRefreshSharedSales');
+    if (rBtn) rBtn.onclick = () => loadSharedSalesFromSupabase(false);
+    renderSharedSalesStatus();
     return;
   }
-  host.innerHTML = state.files.map(f => `
+  host.innerHTML = syncBar + state.files.map(f => `
     <div class="file-row">
       <div class="fi">📄</div>
       <div style="flex:1;min-width:0">
@@ -5869,8 +6157,12 @@ function renderFileList(){
       </div>
       <button class="btn sm danger" onclick="removeFile('${f.id}')">${t('remove')}</button>
     </div>`).join('');
+  const rBtn = document.getElementById('btnRefreshSharedSales');
+  if (rBtn) rBtn.onclick = () => loadSharedSalesFromSupabase(false);
+  renderSharedSalesStatus();
 }
 function removeFile(id){
+  deleteSharedSalesFileFromSupabase(id);
   state.files = state.files.filter(f => f.id !== id);
   state.records = state.records.filter(r => r.fileId !== id);
   bump(); _aggCache.key = null;
@@ -8007,6 +8299,11 @@ function buildRecordsFromPending(cfg){
     for (let j = 0; j < chunk.length; j++) state.records.push(chunk[j]);
   }
 
+  const importedFileObj = state.files[state.files.length - 1];
+  if (importedFileObj && !importedFileObj.isDemo){
+    syncSharedSalesFileToSupabase(importedFileObj, records);
+  }
+
   bump();
   renderFilterBar();
   buildNav();
@@ -8286,6 +8583,15 @@ function init(){
 document.addEventListener('DOMContentLoaded', () => {
   init();
   initHoverImageMagnifier();
+  loadSharedSalesFromSupabase(true);
+  setInterval(() => {
+    if (!document.hidden && state.view !== 'upload'){
+      loadSharedSalesFromSupabase(true);
+    }
+  }, 25000);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) loadSharedSalesFromSupabase(true);
+  });
   loadItemMasterOnline().catch(err => console.error('Item master cloud load failed:', err));
   loadVendorMasterOnline().catch(err => {
     console.error('Vendor master cloud load failed:', err);
